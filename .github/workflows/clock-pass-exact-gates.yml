@@ -1,0 +1,70 @@
+name: SC911 exact-head canonical static gates
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Reviewed exact candidate commit
+        required: true
+        type: string
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: sc911-exact-static-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  static:
+    if: github.repository == 'ensignwesley/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.expected_head }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Assert immutable head and disk reserve
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$GITHUB_SHA" = "$EXPECTED_HEAD"
+          python3 - <<'PY'
+          import shutil
+          d = shutil.disk_usage('.')
+          assert d.free >= 8 * 1024**3, d
+          assert d.used / d.total < .8, d
+          print('SC911_HOSTED_DISK_GATE', d)
+          PY
+          git show --format=fuller --stat HEAD
+          sha256sum extensions/telegram/src/{api-logging.ts,fetch-transport.ts,send-context.ts,send.diagnostics-baseline.test.ts,send.transport-diagnostics.test.ts,transport-diagnostics.ts}
+      - name: Canonical secretless dependency and semantic setup
+        id: setup
+        uses: ./.github/actions/setup-node-env
+        with:
+          semantic-checks: "true"
+          install-bun: "false"
+          cache-mode: "off"
+      - name: Canonical production core test scripts and package typechecks
+        run: corepack pnpm tsgo:all
+      - name: Canonical extension test typecheck
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: corepack pnpm tsgo:extensions:test
+      - name: Canonical repository lint
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: corepack pnpm lint
+      - name: Canonical repository format check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: corepack pnpm format:check
+      - name: Verify source remains immutable
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git diff --exit-code HEAD
