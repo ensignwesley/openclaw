@@ -190,7 +190,9 @@ it("isolates interleaved media requests and does not replay an accepted truncate
     resetTelegramClientOptionsCacheForTests();
     server.closeAllConnections();
     if (server.listening) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
     }
     await claim.release();
     await fs.rm(dir, { recursive: true, force: true });
@@ -230,7 +232,7 @@ it("preserves dispatch-only caller identity and callbacks inside media diagnosti
       expect(init.dispatcher).toBe(caller);
       // A failure after a successfully consumed response still reaches the same logger scope.
       throw original;
-    }, "sendDocument").catch((error) => {
+    }, "sendDocument").catch((error: unknown) => {
       expect(error).toBe(original);
     });
     expect(dispatches).toBe(1);
@@ -249,7 +251,9 @@ it("preserves dispatch-only caller identity and callbacks inside media diagnosti
     await agent.close();
     server.closeAllConnections();
     if (server.listening) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
     }
     await claim.release();
   }

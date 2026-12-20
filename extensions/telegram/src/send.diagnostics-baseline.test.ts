@@ -53,7 +53,7 @@ it.each(["prestart", "truncated-json"] as const)(
         (event: unknown) => {
           counters.requestsCreated++;
           const value = event as { request: { origin: string } };
-          if (new URL(String(value.request.origin)).hostname !== "127.0.0.1") {
+          if (new URL(value.request.origin).hostname !== "127.0.0.1") {
             counters.nonLoopbackRequests++;
           }
         },
@@ -170,9 +170,9 @@ it.each(["prestart", "truncated-json"] as const)(
       resetTelegramClientOptionsCacheForTests();
       server.closeAllConnections();
       if (server.listening) {
-        await new Promise<void>((resolve, reject) =>
-          server.close((error) => (error ? reject(error) : resolve())),
-        );
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
       }
       await claim.release();
       await fs.rm(dir, { recursive: true, force: true });
