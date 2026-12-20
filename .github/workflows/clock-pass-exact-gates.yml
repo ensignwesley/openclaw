@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$GITHUB_SHA" = "$EXPECTED_HEAD"
+          printf 'Controller workflow ref: %s; checked-out product head: %s\n' "$GITHUB_SHA" "$EXPECTED_HEAD"
           python3 - <<'PY'
           import shutil
           d = shutil.disk_usage('.')
