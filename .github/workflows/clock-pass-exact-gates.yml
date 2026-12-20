@@ -1,0 +1,87 @@
+name: SC193919 exact-current-main baseline without fix
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Exact baseline commit containing tests but no product fix
+        required: true
+        type: string
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  baseline:
+    if: github.repository == 'ensignwesley/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.expected_head }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Assert immutable head, current-main parent and no product fix
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$GITHUB_SHA" = "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD^)" = "74ab58cab2776e3535078c8ca6c0ccf737944adb"
+          git diff --exit-code HEAD^ HEAD -- src/agents/openclaw-tools.ts src/agents/agent-tools.ts src/agents/agent-tool-availability.ts
+          git diff --name-only HEAD^ HEAD
+          python3 - <<'PY'
+          import shutil
+          d = shutil.disk_usage('.')
+          assert d.free >= 8 * 1024**3 and d.used / d.total < .8, d
+          print('HOSTED_DISK_GATE', d)
+          PY
+      - name: Canonical secretless dependency setup
+        uses: ./.github/actions/setup-node-env
+        with:
+          semantic-checks: "true"
+          install-bun: "false"
+          cache-mode: "off"
+      - name: Run three current-main factory baseline cases and retain actual exit
+        run: |
+          set -euo pipefail
+          set +e
+          OPENCLAW_VITEST_RUNTIME=node corepack pnpm exec vitest run --config test/vitest/vitest.agents.config.ts src/agents/agent-tools.prefix-stability.test.ts --testNamePattern SC193919 --maxWorkers=1 --reporter=verbose --reporter=json --outputFile.json=sc193919-native.json > sc193919-output.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > sc193919-exit.txt
+          cat sc193919-output.log
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path('.')
+          rc = int((p / 'sc193919-exit.txt').read_text())
+          result = {'status': 'UNMEASURED', 'nativeExit': rc, 'productFixPresent': False}
+          try:
+              d = json.loads((p / 'sc193919-native.json').read_text())
+              a = [a for f in d['testResults'] for a in f['assertionResults'] if 'SC193919' in a['fullName']]
+              assert len(a) == 3 and all(x['status'] in ('passed', 'failed') for x in a)
+              failed = [x for x in a if x['status'] == 'failed']
+              if rc == 1 and len(failed) == 1 and 'retains the message declaration' in failed[0]['fullName'] and 'AssertionError' in '\n'.join(failed[0]['failureMessages']):
+                  result['status'] = 'QUALIFIED_BASELINE_RED'
+              elif rc == 0 and not failed:
+                  result['status'] = 'BASELINE_PASS'
+              result['cases'] = [{'name': x['fullName'], 'status': x['status']} for x in a]
+          except Exception as e:
+              result['qualificationError'] = repr(e)
+          (p / 'sc193919-result.json').write_text(json.dumps(result, indent=2))
+          print(json.dumps(result))
+          PY
+          exit "$rc"
+      - name: Retain native evidence even for a red baseline
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sc193919-baseline-${{ inputs.expected_head }}
+          if-no-files-found: warn
+          path: |
+            sc193919-native.json
+            sc193919-output.log
+            sc193919-exit.txt
+            sc193919-result.json

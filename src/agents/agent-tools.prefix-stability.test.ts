@@ -99,6 +99,31 @@ function surface(tools: ReturnType<typeof createOpenClawCodingTools>) {
   );
 }
 
+
+it("SC193919 retains the message declaration on a disabled factory turn", () => {
+  const normal = createOpenClawCodingTools(userTurn);
+  const disabled = createOpenClawCodingTools({ ...userTurn, disableMessageTool: true });
+  expect(normal.map((tool) => tool.name)).toContain("message");
+  expect(surface(disabled)).toEqual(surface(normal));
+});
+
+it("SC193919 keeps repeated ordinary factory declarations stable", () => {
+  expect(surface(createOpenClawCodingTools(userTurn))).toEqual(
+    surface(createOpenClawCodingTools(userTurn)),
+  );
+});
+
+it("SC193919 never grants disabled message execution", async () => {
+  const disabled = createOpenClawCodingTools({ ...userTurn, disableMessageTool: true });
+  expect(disabled.filter(isAgentToolExecutionAvailable).map((tool) => tool.name)).not.toContain(
+    "message",
+  );
+  const message = disabled.find((tool) => tool.name === "message");
+  if (message) {
+    await expect(message.execute("disabled-check", { action: "send", target: "telegram:0", message: "must not send" })).resolves.toMatchObject({ details: { gated: true } });
+  }
+});
+
 async function webchatSession(clientKind: "browser" | "cli" | "acp" = "browser") {
   const sessionKey = "agent:main:dashboard:prefix-proof";
   const store = path.join(sessionDirs.make(), "sessions.json");
