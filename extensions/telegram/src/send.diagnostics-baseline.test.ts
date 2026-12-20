@@ -159,10 +159,24 @@ it.each(["prestart", "truncated-json"] as const)(
       expect(diagnostic).not.toContain("synthetic");
       expect(diagnostic).not.toContain("127.0.0.1");
       expect(diagnostic).not.toContain(media);
-      expect.soft(diagnostic).toMatch(/phase["=: ]/i);
-      expect.soft(diagnostic).toMatch(/status["=: ]/i);
-      expect.soft(diagnostic).toMatch(/apiAttempts["=: ]/i);
-      expect.soft(diagnostic).toMatch(/transportAttempts["=: ]/i);
+      expect.soft(diagnostic).toMatch(/"transport":\[/);
+      expect.soft(diagnostic).toMatch(/"observedTransportAttempts":/);
+      if (diagnostic) {
+        const details = JSON.parse(diagnostic.slice(diagnostic.indexOf(" transport=") + 11));
+        expect.soft(details.apiAttempts).toBe(counters.apiAttempts);
+        expect.soft(details.observedTransportAttempts).toBe(counters.requestsCreated);
+        if (Array.isArray(details.transport)) {
+          expect(details.transport).toHaveLength(Math.min(12, counters.requestsCreated));
+          for (const attempt of details.transport) {
+            expect(attempt).toEqual({
+              mode: "direct",
+              phase: kind === "prestart" ? "before_request" : "response_headers",
+              requestStarted: kind !== "prestart",
+              httpStatus: kind === "prestart" ? null : 200,
+            });
+          }
+        }
+      }
     } finally {
       for (const [name, listener] of channels) {
         diagnosticsChannel.unsubscribe(name, listener);

@@ -26,6 +26,23 @@ const readLog = (index: number) => {
   const json = message.slice(message.indexOf(" transport=") + " transport=".length);
   return JSON.parse(json);
 };
+const useDirectLoopback = () => {
+  for (const key of [
+    "ALL_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "OPENCLAW_PROXY_URL",
+    "OPENCLAW_PROXY_ACTIVE",
+    "OPENCLAW_DEBUG_PROXY_URL",
+    "OPENCLAW_DEBUG_PROXY_ENABLED",
+    "OPENCLAW_DIAGNOSTICS",
+  ]) {
+    vi.stubEnv(key, "");
+    vi.stubEnv(key.toLowerCase(), "");
+  }
+  vi.stubEnv("NO_PROXY", "127.0.0.1,localhost,::1");
+  vi.stubEnv("no_proxy", "127.0.0.1,localhost,::1");
+};
 afterEach(() => {
   resetTelegramClientOptionsCacheForTests();
   vi.unstubAllEnvs();
@@ -57,14 +74,11 @@ it("keeps unobserved media errors bounded and private without changing error ide
   expect(readLog(1)).toEqual(readLog(0));
   expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain(secret);
   expect(readLog(0)).toEqual({
-    phase: "unobserved",
-    status: null,
     apiAttempts: 1,
-    transportAttempts: 0,
-    dispatcherMode: "unobserved",
-    requestStartObserved: false,
+    observedTransportAttempts: 0,
+    transport: [],
     codes: ["ECONNRESET", "ECONNREFUSED"],
-    kinds: ["Error", "TypeError"],
+    errorKinds: ["Error", "TypeError"],
     syscalls: ["read", "connect"],
   });
   expect(JSON.stringify(readLog(0)).length).toBeLessThan(2048);
@@ -154,23 +168,21 @@ it("isolates interleaved media requests and does not replay an accepted truncate
     expect(await send("124")).toBe("failure");
     expect(logs.apiError).toHaveBeenCalledTimes(1);
     expect(readLog(0)).toMatchObject({
-      phase: "response-headers",
-      status: 418,
       apiAttempts: 1,
-      transportAttempts: 1,
-      dispatcherMode: "direct",
-      requestStartObserved: true,
+      observedTransportAttempts: 1,
+      transport: [
+        { mode: "direct", phase: "response_headers", requestStarted: true, httpStatus: 418 },
+      ],
     });
     releaseFirst();
     expect(await first).toBe("failure");
     expect(logs.apiError).toHaveBeenCalledTimes(2);
     expect(readLog(1)).toMatchObject({
-      phase: "response-headers",
-      status: 200,
       apiAttempts: 1,
-      transportAttempts: 1,
-      dispatcherMode: "direct",
-      requestStartObserved: true,
+      observedTransportAttempts: 1,
+      transport: [
+        { mode: "direct", phase: "response_headers", requestStarted: true, httpStatus: 200 },
+      ],
     });
     expect(accepted).toBe(2);
     expect(unexpected).toBe(0);
@@ -238,12 +250,9 @@ it("preserves dispatch-only caller identity and callbacks inside media diagnosti
     expect(dispatches).toBe(1);
     expect(logs.apiError).toHaveBeenCalledTimes(1);
     expect(readLog(0)).toMatchObject({
-      phase: "unobserved",
-      status: null,
       apiAttempts: 1,
-      transportAttempts: 0,
-      dispatcherMode: "unobserved",
-      requestStartObserved: false,
+      observedTransportAttempts: 0,
+      transport: [],
     });
     expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain(original.message);
   } finally {
@@ -285,15 +294,147 @@ it("preserves opaque caller dispatch failures inside media diagnostics", async (
     expect(caller.dispatch).toHaveBeenCalledTimes(2);
     expect(logs.apiError).toHaveBeenCalledTimes(1);
     expect(readLog(0)).toMatchObject({
-      phase: "unobserved",
-      status: null,
       apiAttempts: 1,
-      transportAttempts: 0,
-      dispatcherMode: "unobserved",
-      requestStartObserved: false,
+      observedTransportAttempts: 0,
+      transport: [],
     });
     expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain(original.message);
   } finally {
     await transport.close();
   }
+});
+
+it("retains an earlier 502 when the final managed dispatch never starts", async () => {
+  useDirectLoopback();
+  const claim = await acquireTestPortBlock({ offsets: [0] });
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(502, { "content-type": "text/plain" });
+      response.end("SYNTHETIC_PRIVATE_502_BODY");
+    });
+  });
+  const transport = createTelegramTransport();
+  const request = createTelegramNonIdempotentRequestWithDiag({ cfg: {}, retry: { attempts: 1 } });
+  try {
+    server.listen(claim.port, "127.0.0.1");
+    await once(server, "listening");
+    const input = `http://127.0.0.1:${claim.port}/sendDocument`;
+    await expect(
+      request(async () => {
+        const first = await transport.fetch(input);
+        expect(first.status).toBe(502);
+        await first.text();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error) {
+              reject(error);
+            } else {
+              resolve();
+            }
+          });
+        });
+        return await transport.fetch(input);
+      }, "sendDocument"),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(logs.apiError).toHaveBeenCalledTimes(1);
+    const log = readLog(0);
+    expect(log.apiAttempts).toBe(1);
+    expect(log.transport).toEqual(expect.any(Array));
+    expect(log.observedTransportAttempts).toBeGreaterThanOrEqual(2);
+    expect(log.transport).toHaveLength(log.observedTransportAttempts);
+    expect(log.transport[0]).toEqual({
+      mode: "direct",
+      phase: "response_headers",
+      requestStarted: true,
+      httpStatus: 502,
+    });
+    for (const attempt of log.transport.slice(1)) {
+      expect(attempt).toMatchObject({
+        phase: "before_request",
+        requestStarted: false,
+        httpStatus: null,
+      });
+    }
+    expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain("SYNTHETIC_PRIVATE");
+    expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain(input);
+    console.log("SC911_HISTORY", JSON.stringify(log));
+  } finally {
+    await transport.close();
+    server.closeAllConnections();
+    if (server.listening) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    await claim.release();
+  }
+});
+
+it("bounds history to the last twelve dispatches while preserving total counts and privacy", async () => {
+  useDirectLoopback();
+  const claim = await acquireTestPortBlock({ offsets: [0] });
+  let requests = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(requests++ < 3 ? 400 : 418, { "content-type": "text/plain" });
+      response.end("SYNTHETIC_PRIVATE_HISTORY_BODY");
+    });
+  });
+  const transport = createTelegramTransport();
+  const request = createTelegramNonIdempotentRequestWithDiag({ cfg: {}, retry: { attempts: 1 } });
+  const original = new Error("SYNTHETIC_PRIVATE_HISTORY_ERROR");
+  try {
+    server.listen(claim.port, "127.0.0.1");
+    await once(server, "listening");
+    const input = `http://127.0.0.1:${claim.port}/sendDocument`;
+    await expect(
+      request(async () => {
+        for (let index = 0; index < 15; index++) {
+          const response = await transport.fetch(input);
+          expect(response.status).toBe(index < 3 ? 400 : 418);
+          await response.text();
+        }
+        throw original;
+      }, "sendDocument"),
+    ).rejects.toBe(original);
+    expect(requests).toBe(15);
+    expect(logs.apiError).toHaveBeenCalledTimes(1);
+    const log = readLog(0);
+    expect(log.apiAttempts).toBe(1);
+    expect(log.transport).toEqual(expect.any(Array));
+    expect(log.observedTransportAttempts).toBe(15);
+    expect(log.transport).toEqual(
+      Array.from({ length: 12 }, () => ({
+        mode: "direct",
+        phase: "response_headers",
+        requestStarted: true,
+        httpStatus: 418,
+      })),
+    );
+    expect(JSON.stringify(log).length).toBeLessThan(4096);
+    expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain("SYNTHETIC_PRIVATE");
+    expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain(input);
+    console.log("SC911_HISTORY_BOUND", JSON.stringify(log));
+  } finally {
+    await transport.close();
+    server.closeAllConnections();
+    if (server.listening) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    await claim.release();
+  }
+});
+
+it("does not add media history to non-media failures or change their identity", async () => {
+  const original = new Error("non-media diagnostic control");
+  const request = createTelegramNonIdempotentRequestWithDiag({ cfg: {}, retry: { attempts: 1 } });
+  await expect(request(() => Promise.reject(original), "sendMessage")).rejects.toBe(original);
+  expect(logs.apiError).toHaveBeenCalledTimes(1);
+  expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain('"transport":[');
+  expect(String(logs.apiError.mock.calls[0]?.[0])).not.toContain('"apiAttempts":');
 });

@@ -58,17 +58,21 @@ const errorSyscalls = new Set([
   "getnameinfo",
 ]);
 type DispatcherMode = "direct" | "env-proxy" | "explicit-proxy" | "caller-provided" | "unobserved";
+type TransportObservation = {
+  mode?: DispatcherMode;
+  phase: "before_request" | "request_started" | "response_headers";
+  requestStarted: boolean;
+  httpStatus: number | null;
+};
 type Observation = {
-  phase: "unobserved" | "dispatch" | "request-start" | "response-headers";
-  status: number | null;
   apiAttempts: number;
-  transportAttempts: number;
-  dispatcherMode: DispatcherMode;
-  requestStartObserved: boolean;
+  observedTransportAttempts: number;
+  transport: TransportObservation[];
   codes: Set<string>;
-  kinds: Set<string>;
+  errorKinds: Set<string>;
   syscalls: Set<string>;
 };
+const MAX_TRANSPORT_HISTORY = 12;
 const observations = new AsyncLocalStorage<Observation>();
 
 export function withTelegramMediaDiagnostics<T>(
@@ -80,14 +84,11 @@ export function withTelegramMediaDiagnostics<T>(
   }
   return observations.run(
     {
-      phase: "unobserved",
-      status: null,
       apiAttempts: 0,
-      transportAttempts: 0,
-      dispatcherMode: "unobserved",
-      requestStartObserved: false,
+      observedTransportAttempts: 0,
+      transport: [],
       codes: new Set(),
-      kinds: new Set(),
+      errorKinds: new Set(),
       syscalls: new Set(),
     },
     fn,
@@ -112,7 +113,7 @@ function recordError(observation: Observation, error: unknown): void {
       }
       for (const [key, allowed, values] of [
         ["code", errorCodes, observation.codes],
-        ["name", errorKinds, observation.kinds],
+        ["name", errorKinds, observation.errorKinds],
         ["syscall", errorSyscalls, observation.syscalls],
       ] as const) {
         const value = Reflect.get(candidate, key);
@@ -142,31 +143,37 @@ export function observeTelegramApiAttempt<T>(fn: () => Promise<T>): Promise<T> {
 
 export function observeTelegramDispatcher(
   dispatcher: Dispatcher,
-  mode: DispatcherMode,
+  mode?: DispatcherMode,
 ): Dispatcher {
   const observation = observations.getStore();
   if (!observation) {
     return dispatcher;
   }
   return dispatcher.compose((dispatch) => (options, handler) => {
-    observation.transportAttempts = Math.min(
+    observation.observedTransportAttempts = Math.min(
       Number.MAX_SAFE_INTEGER,
-      observation.transportAttempts + 1,
+      observation.observedTransportAttempts + 1,
     );
-    observation.phase = "dispatch";
-    observation.status = null;
-    observation.dispatcherMode = mode;
-    observation.requestStartObserved = false;
+    const attempt: TransportObservation = {
+      mode,
+      phase: "before_request",
+      requestStarted: false,
+      httpStatus: null,
+    };
+    observation.transport.push(attempt);
+    if (observation.transport.length > MAX_TRANSPORT_HISTORY) {
+      observation.transport.shift();
+    }
     return dispatch(options, {
       ...handler,
       onRequestStart(controller, context) {
-        observation.requestStartObserved = true;
-        observation.phase = "request-start";
+        attempt.requestStarted = true;
+        attempt.phase = "request_started";
         handler.onRequestStart?.call(this, controller, context);
       },
       onResponseStart(controller, statusCode, headers, statusMessage) {
-        observation.phase = "response-headers";
-        observation.status = statusCode >= 100 && statusCode <= 599 ? statusCode : null;
+        attempt.phase = "response_headers";
+        attempt.httpStatus = statusCode >= 100 && statusCode <= 599 ? statusCode : null;
         handler.onResponseStart?.call(this, controller, statusCode, headers, statusMessage);
       },
       onResponseError(controller, error) {
@@ -184,14 +191,11 @@ export function formatTelegramRequestDiagnostics(error: unknown): string | undef
   }
   recordError(observation, error);
   return ` transport=${JSON.stringify({
-    phase: observation.phase,
-    status: observation.status,
     apiAttempts: observation.apiAttempts,
-    transportAttempts: observation.transportAttempts,
-    dispatcherMode: observation.dispatcherMode,
-    requestStartObserved: observation.requestStartObserved,
+    observedTransportAttempts: observation.observedTransportAttempts,
+    transport: observation.transport,
     codes: [...observation.codes],
-    kinds: [...observation.kinds],
+    errorKinds: [...observation.errorKinds],
     syscalls: [...observation.syscalls],
   })}`;
 }

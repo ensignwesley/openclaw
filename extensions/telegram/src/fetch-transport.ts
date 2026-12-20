@@ -667,7 +667,7 @@ export function createTelegramTransport(
           init,
           observeTelegramDispatcher(
             requestDispatcher,
-            attempt.exportAttempt.dispatcherPolicy?.mode ?? "unobserved",
+            attempt.exportAttempt.dispatcherPolicy?.mode,
           ),
         );
         signal?.throwIfAborted();
