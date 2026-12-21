@@ -1,0 +1,94 @@
+name: SC193919 qualified-route current-main three cases
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Exact baseline commit containing user-entry diagnostic but no product fix
+        required: true
+        type: string
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  baseline:
+    if: github.repository == 'ensignwesley/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.expected_head }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Assert immutable head, fresh main parent and no product patch
+        env:
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$GITHUB_SHA" = "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD^)" = "d88b346358c764bebe9bd12596f3e9419b45fb34"
+          printf 'ACTUAL_SOURCE_HEAD=%s\nACTUAL_BASE=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^)"
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" = 2
+          git diff --exit-code HEAD^ HEAD -- src packages extensions scripts test/helpers
+          git diff --name-only HEAD^ HEAD
+          mkdir -p sc193919-evidence
+          git rev-parse HEAD HEAD^ > sc193919-evidence/checkout.txt
+          python3 - <<'PY'
+          import shutil
+          d = shutil.disk_usage('.')
+          assert d.free >= 8 * 1024**3 and d.used / d.total < .8, d
+          print('HOSTED_DISK_GATE', d)
+          PY
+      - name: Canonical secretless dependency setup
+        uses: ./.github/actions/setup-node-env
+        with:
+          semantic-checks: "true"
+          install-bun: "false"
+          cache-mode: "off"
+      - name: Prepare real stamped Gateway runtime
+        run: |
+          set -euo pipefail
+          set +e
+          node scripts/prepare-vitest-runtime.mjs --with-ai-package > sc193919-evidence/build.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > sc193919-evidence/build-exit.txt
+          tail -100 sc193919-evidence/build.log
+          exit "$rc"
+      - name: ONE original three-turn user-entry attempt on unchanged main
+        env:
+          OPENCLAW_VITEST_RUNTIME: node
+          OPENCLAW_E2E_USE_PREBUILT_DIST: "1"
+          OPENCLAW_E2E_WORKERS: "1"
+          OPENCLAW_E2E_VERBOSE: "1"
+          LANE_E1_PROOF_OUTPUT: ${{ github.workspace }}/sc193919-evidence/gateway
+        run: |
+          set -euo pipefail
+          set +e
+          corepack pnpm exec vitest run --config test/vitest/vitest.e2e.config.ts test/sc193919-user-entry.e2e.test.ts --maxWorkers=1 --reporter=verbose --reporter=json --outputFile.json=sc193919-evidence/native.json > sc193919-evidence/test.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > sc193919-evidence/native-exit.txt
+          cat sc193919-evidence/test.log
+          python3 - <<'PY'
+          import json,pathlib
+          p=pathlib.Path('sc193919-evidence')
+          for f in sorted(p.rglob('*.json')):
+              if f.name != 'requests.json':
+                  print('EVIDENCE_JSON',str(f),f.read_text())
+          req=p/'gateway/requests.json'
+          if req.exists():
+              import base64
+              print('EXACT_REQUESTS_BASE64',base64.b64encode(req.read_bytes()).decode())
+          PY
+          exit "$rc"
+      - name: Retain actual exits, captures and setup failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sc193919-user-entry-${{ inputs.expected_head }}
+          if-no-files-found: warn
+          path: sc193919-evidence/
