@@ -1,4 +1,4 @@
-name: SC911 exact-head canonical static gates
+name: 204757 exact-c0 route-owner and canonical static gates
 on:
   workflow_dispatch:
     inputs:
@@ -12,7 +12,7 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: sc911-exact-static-${{ github.ref }}
+  group: 204757-exact-static-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   static:
@@ -30,7 +30,8 @@ jobs:
           EXPECTED_HEAD: ${{ inputs.expected_head }}
         run: |
           set -euo pipefail
-          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_HEAD" = "c0b537f1a1b541f451a52846d40a05f86a4e3ddf"
+          mkdir -p "$RUNNER_TEMP/proof-204757"
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           printf 'Controller workflow ref: %s; checked-out product head: %s\n' "$GITHUB_SHA" "$EXPECTED_HEAD"
           python3 - <<'PY'
@@ -38,10 +39,11 @@ jobs:
           d = shutil.disk_usage('.')
           assert d.free >= 8 * 1024**3, d
           assert d.used / d.total < .8, d
-          print('SC911_HOSTED_DISK_GATE', d)
+          print('SC204757_HOSTED_DISK_GATE', d)
           PY
+          printf 'ACTUAL_SOURCE_HEAD=%s\n' "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/proof-204757/checkout.txt"
           git show --format=fuller --stat HEAD
-          sha256sum extensions/telegram/src/{api-logging.ts,fetch-transport.ts,send-context.ts,send.diagnostics-baseline.test.ts,send.transport-diagnostics.test.ts,transport-diagnostics.ts}
+          sha256sum src/logging/{redact.ts,redact-patterns.ts,log-tail-redaction.test.ts} | tee "$RUNNER_TEMP/proof-204757/source-sha256.txt"
       - name: Canonical secretless dependency and semantic setup
         id: setup
         uses: ./.github/actions/setup-node-env
@@ -49,17 +51,52 @@ jobs:
           semantic-checks: "true"
           install-bun: "false"
           cache-mode: "off"
+      - name: Route-owner regression cases
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          OPENCLAW_VITEST_RUNTIME: node
+        run: |
+          set -uo pipefail
+          set +e
+          corepack pnpm test src/logging/log-tail-redaction.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/proof-204757/route-owner-native.json" 2>&1 | tee "$RUNNER_TEMP/proof-204757/route-owner.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$RUNNER_TEMP/proof-204757/route-owner.exit"
+          exit "$status"
       - name: Canonical production core test scripts and package typechecks
-        run: corepack pnpm tsgo:all
+        run: |
+          set -uo pipefail
+          set +e
+          corepack pnpm tsgo:all 2>&1 | tee "$RUNNER_TEMP/proof-204757/typechecks.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$RUNNER_TEMP/proof-204757/typechecks.exit"
+          exit "$status"
       - name: Canonical extension test typecheck
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: corepack pnpm tsgo:extensions:test
+        run: |
+          set -uo pipefail
+          set +e
+          corepack pnpm tsgo:extensions:test 2>&1 | tee "$RUNNER_TEMP/proof-204757/extension-test-typecheck.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$RUNNER_TEMP/proof-204757/extension-test-typecheck.exit"
+          exit "$status"
       - name: Canonical repository lint
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: corepack pnpm lint
+        run: |
+          set -uo pipefail
+          set +e
+          corepack pnpm lint 2>&1 | tee "$RUNNER_TEMP/proof-204757/lint.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$RUNNER_TEMP/proof-204757/lint.exit"
+          exit "$status"
       - name: Canonical repository format check
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: corepack pnpm format:check
+        run: |
+          set -uo pipefail
+          set +e
+          corepack pnpm format:check 2>&1 | tee "$RUNNER_TEMP/proof-204757/format.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$RUNNER_TEMP/proof-204757/format.exit"
+          exit "$status"
       - name: Verify source remains immutable
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
@@ -68,3 +105,10 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git diff --exit-code HEAD
+      - name: Preserve native logs and exits
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-204757-native
+          path: ${{ runner.temp }}/proof-204757
+          if-no-files-found: error
